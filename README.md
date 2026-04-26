@@ -34,12 +34,17 @@ import (
 var embedded embed.FS
 
 func main() {
-    sub, _ := fs.Sub(embedded, "static")
+    sub, err := fs.Sub(embedded, "static")
+    if err != nil {
+        panic(err)
+    }
     src := cfsread.Source{ID: "app", FS: sub}
 
     // Register decompressors (optional — plain files pass through).
     reg := decompress.NewRegistry()
-    _ = reg.Register(lz4.New())
+    if err := reg.Register(lz4.New()); err != nil {
+        panic(err)
+    }
 
     r := cfsread.New(cfsread.Options{
         MaxEntries: 1000,
@@ -57,14 +62,17 @@ func main() {
 
 ## Sources
 
-A `Source` pairs an `io/fs.FS` with a stable string ID used for cache namespacing.
+A `Source` pairs an `io/fs.FS` with a stable string ID used for cache namespacing. The ID must be non-empty and unique per logical filesystem.
 
 ```go
-// embed.FS
+// embed.FS — construct directly.
 src := cfsread.Source{ID: "embed", FS: myEmbedFS}
 
-// os.Root — confined to a directory, rejects traversal and symlink escapes
+// os.Root — confined to a directory, rejects traversal and symlink escapes.
 src, closer, err := cfsread.NewRootSource("disk", "/var/data")
+if err != nil {
+    // handle error
+}
 defer closer.Close()
 ```
 
@@ -72,11 +80,13 @@ defer closer.Close()
 
 ```go
 r := cfsread.New(cfsread.Options{
-    MaxBytes:   1 << 20, // entries > 1 MB bypass the cache
-    MaxEntries: 500,     // cap at 500 cached items
-    MaxIdleAge: 10 * time.Minute, // evict entries idle > 10 min
+    MaxBytes:   1 << 20,            // entries > 1 MB bypass the cache
+    MaxEntries: 500,                // cap at 500 cached items
+    MaxIdleAge: 10 * time.Minute,   // evict entries idle > 10 min
 })
 ```
+
+All bounds are optional. Zero means unlimited.
 
 ## Invalidation
 
@@ -119,8 +129,8 @@ package zstd
 
 type Decompressor struct{}
 
-func (Decompressor) Name() string           { return "zstd" }
-func (Decompressor) Magic() [][]byte        { return [][]byte{{0x28, 0xB5, 0x2F, 0xFD}} }
+func (Decompressor) Name() string    { return "zstd" }
+func (Decompressor) Magic() [][]byte { return [][]byte{{0x28, 0xB5, 0x2F, 0xFD}} }
 func (Decompressor) Decompress(dst, src []byte) ([]byte, error) {
     // decompress src into dst, reusing dst's capacity if possible
     // ...
@@ -128,33 +138,60 @@ func (Decompressor) Decompress(dst, src []byte) ([]byte, error) {
 
 // Registration:
 reg := decompress.NewRegistry()
-reg.Register(zstd.Decompressor{})
+if err := reg.Register(zstd.Decompressor{}); err != nil {
+    // handle validation error (nil decompressor, empty/duplicate magic, etc.)
+}
 ```
 
 Requirements:
+
 - Implementations must be safe for concurrent use.
-- `Magic` must return at least one byte sequence.
+- `Magic` must return at least one non-empty byte sequence.
 - If two decompressors share a magic prefix, `Register` returns an error.
+- Magic bytes are defensively copied at registration — mutation after `Register` has no effect.
 
-## Performance notes
+## Error handling
 
-- **Zero-alloc cache hits**: Once a file is cached, `Read` returns the cached byte slice without allocation. The cache stores the decompressed result directly.
+`Read` returns typed sentinel errors for validation failures, supporting `errors.Is`:
+
+```go
+data, err := r.Read(ctx, src, name)
+switch {
+case errors.Is(err, cfsread.ErrReaderClosed):
+    // reader was closed
+case errors.Is(err, cfsread.ErrEmptySourceID):
+    // Source.ID was empty
+case errors.Is(err, cfsread.ErrNilSourceFS):
+    // Source.FS was nil
+}
+```
+
+The `decompress` package also exports sentinel errors for registration validation: `ErrNilDecompressor`, `ErrNoMagic`, `ErrEmptyMagic`, `ErrDuplicateMagic`.
+
+## Performance characteristics
+
+- **Zero-alloc cache hits**: Once a file is cached, `Read` returns the cached byte slice without allocation. The caller must not mutate the returned slice.
 - **Singleflight coalescing**: Concurrent reads of the same `(source ID, path)` pair share a single in-flight I/O + decompression call. Other goroutines await the result.
 - **Lazy eviction**: Idle-age eviction is checked on access rather than via a background timer, avoiding goroutine overhead.
+- **Read buffer preallocation**: `Stat` size is used to preallocate the read buffer, avoiding incremental growth on cache misses.
 
 ## API overview
 
-| Type / Function | Description |
-|---|---|
-| `Reader` | Core cached reader (thread-safe) |
-| `Reader.Read(ctx, src, name)` | Read a file, using cache and decompression |
-| `Reader.Invalidate(fsName, path)` | Remove one cached entry |
-| `Reader.InvalidateFS(fsName)` | Remove all entries for a filesystem |
-| `Reader.Close()` | Mark reader as closed |
-| `Source` | `io/fs.FS` + string ID pair |
-| `NewRootSource(id, dir)` | Confined `os.Root` source |
-| `Options` | Cache bounds, registry, metrics, logger |
-| `decompress.Registry` | Magic-byte dispatch table |
-| `decompress.Decompressor` | Plugin interface |
-| `lz4.Decompressor` | Official LZ4 frame-format plugin |
-| `Metrics` / `Logger` | Observation interfaces |
+| Type / Function                   | Description                                |
+| --------------------------------- | ------------------------------------------ |
+| `Reader`                          | Core cached reader (thread-safe)           |
+| `Reader.Read(ctx, src, name)`     | Read a file, using cache and decompression |
+| `Reader.Invalidate(fsName, path)` | Remove one cached entry                    |
+| `Reader.InvalidateFS(fsName)`     | Remove all entries for a filesystem        |
+| `Reader.Close()`                  | Mark reader as closed                      |
+| `Source`                          | `io/fs.FS` + string ID pair                |
+| `NewRootSource(id, dir)`          | Confined `os.Root` source                  |
+| `Options`                         | Cache bounds, registry, metrics, logger    |
+| `decompress.Registry`             | Magic-byte dispatch table                  |
+| `decompress.Decompressor`         | Plugin interface                           |
+| `lz4.Decompressor`                | Official LZ4 frame-format plugin           |
+| `Metrics` / `Logger`              | Observation interfaces                     |
+
+## Architecture
+
+See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for package layout, data flow diagrams, and internal design.

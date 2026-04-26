@@ -1,3 +1,6 @@
+# Agent/IDE config
+.pi/
+
 # Folders to skip
 node_modules/
 bin/

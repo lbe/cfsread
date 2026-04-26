@@ -21,4 +21,7 @@
 .claude
 .kilo
 .vscode
+.pi
+node_modules/
 AGENTS.md
+GEMINI.md
