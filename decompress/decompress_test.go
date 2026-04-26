@@ -4,7 +4,7 @@ import (
 	"errors"
 	"testing"
 
-	"go.local/cfsread/decompress"
+	"github.com/lbe/cfsread/decompress"
 )
 
 // fakeDecompressor is a test double.

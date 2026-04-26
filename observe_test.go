@@ -4,7 +4,7 @@ import (
 	"testing"
 	"time"
 
-	"go.local/cfsread"
+	"github.com/lbe/cfsread"
 )
 
 func TestNopMetrics_NoPanic(_ *testing.T) {

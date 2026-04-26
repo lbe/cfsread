@@ -14,9 +14,9 @@ import (
 
 	lz4pkg "github.com/pierrec/lz4/v4"
 
-	"go.local/cfsread"
-	"go.local/cfsread/decompress"
-	"go.local/cfsread/decompress/lz4"
+	"github.com/lbe/cfsread"
+	"github.com/lbe/cfsread/decompress"
+	"github.com/lbe/cfsread/decompress/lz4"
 )
 
 // ---------------------------------------------------------------------------

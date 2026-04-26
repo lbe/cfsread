@@ -7,7 +7,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"go.local/cfsread"
+	"github.com/lbe/cfsread"
 )
 
 //go:embed testdata/*

@@ -7,7 +7,7 @@ import (
 	"testing/synctest"
 	"time"
 
-	"go.local/cfsread/internal/cache"
+	"github.com/lbe/cfsread/internal/cache"
 )
 
 func TestLRU_GetPutRoundTrip(t *testing.T) {

@@ -3,7 +3,7 @@
 ## Package layout
 
 ```
-go.local/cfsread
+github.com/lbe/cfsread
 ├── cfsread (root)          # Reader, Source, Options, observability
 ├── decompress/             # Decompressor interface + Registry
 │   └── lz4/                # LZ4 frame-format plugin

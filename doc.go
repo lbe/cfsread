@@ -34,7 +34,7 @@
 // interface (Name, Magic, Decompress) and is registered via
 // decompress.Registry. Matching is based on leading magic bytes; the longest
 // match wins. An official LZ4 frame-format plugin is provided in the
-// go.local/cfsread/decompress/lz4 sub-package.
+// github.com/lbe/cfsread/decompress/lz4 sub-package.
 //
 // # Context Support
 //

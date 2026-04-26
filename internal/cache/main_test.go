@@ -4,7 +4,7 @@ import (
 	"os"
 	"testing"
 
-	"go.local/cfsread/internal/leakcheck"
+	"github.com/lbe/cfsread/internal/leakcheck"
 )
 
 func TestMain(m *testing.M) {

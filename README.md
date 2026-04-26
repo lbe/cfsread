@@ -1,5 +1,13 @@
 # cfsread
 
+[![Go Reference](https://pkg.go.dev/badge/github.com/lbe/cfsread.svg)](https://pkg.go.dev/github.com/lbe/cfsread)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
+[![Go Version](https://img.shields.io/badge/Go-1.26.0-blue.svg)](https://go.dev/dl/)
+[![Go Report Card](https://goreportcard.com/badge/github.com/lbe/cfsread)](https://goreportcard.com/report/github.com/lbe/cfsread)
+[![CI](https://github.com/lbe/cfsread/actions/workflows/ci.yml/badge.svg)](https://github.com/lbe/cfsread/actions/workflows/ci.yml)
+[![Release](https://github.com/lbe/cfsread/actions/workflows/release.yml/badge.svg)](https://github.com/lbe/cfsread/actions/workflows/release.yml)
+[![codecov](https://codecov.io/gh/lbe/cfsread/branch/main/graph/badge.svg)](https://codecov.io/gh/lbe/cfsread)
+
 Cached file reader with transparent decompression and singleflight coalescing for Go.
 
 ## What it does
@@ -11,7 +19,7 @@ Designed for high-throughput, read-mostly workloads — static asset serving, co
 ## Installation
 
 ```bash
-go get go.local/cfsread
+go get github.com/lbe/cfsread
 ```
 
 ## Quick start
@@ -25,9 +33,9 @@ import (
     "fmt"
     "io/fs"
 
-    "go.local/cfsread"
-    "go.local/cfsread/decompress"
-    "go.local/cfsread/decompress/lz4"
+    "github.com/lbe/cfsread"
+    "github.com/lbe/cfsread/decompress"
+    "github.com/lbe/cfsread/decompress/lz4"
 )
 
 //go:embed static/*

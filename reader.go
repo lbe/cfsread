@@ -9,8 +9,8 @@ import (
 	"sync/atomic"
 	"time"
 
-	"go.local/cfsread/decompress"
-	"go.local/cfsread/internal/cache"
+	"github.com/lbe/cfsread/decompress"
+	"github.com/lbe/cfsread/internal/cache"
 	"golang.org/x/sync/singleflight"
 )
 
