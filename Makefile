@@ -1,4 +1,4 @@
-.PHONY: help test test-race lint format bench check clean
+.PHONY: help test test-race lint format bench check clean dist-clean
 
 .DEFAULT_GOAL := help
 
@@ -26,3 +26,7 @@ check: format lint test-race ## Full CI gate: format + lint + test-race
 
 clean: ## Clear test cache
 	go clean -testcache
+
+dist-clean: clean ## Remove all build artifacts
+	rm -f cfsread-lz4
+	go clean ./...

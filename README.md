@@ -200,6 +200,18 @@ The `decompress` package also exports sentinel errors for registration validatio
 | `lz4.Decompressor`                | Official LZ4 frame-format plugin           |
 | `Metrics` / `Logger`              | Observation interfaces                     |
 
+## Pre-compressing assets with cfsread-lz4
+
+The `cfsread-lz4` command recursively compresses files in a directory using LZ4 frame format, preserving file names. This is intended for use as a `go:generate` directive in consuming applications:
+
+```go
+//go:generate go run github.com/lbe/cfsread/cmd/cfsread-lz4 ./assets
+```
+
+When the LZ4 decompressor is registered in the `Reader`, these files are transparently decompressed on read — no special handling needed in application code. Files already compressed in a known format (gzip, bzip2, xz, zstd, zip, etc.) are skipped automatically.
+
+See [cmd/cfsread-lz4/README.md](cmd/cfsread-lz4/README.md) for full documentation.
+
 ## Architecture
 
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for package layout, data flow diagrams, and internal design.
