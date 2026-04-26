@@ -1,0 +1,22 @@
+# Folders to skip
+node_modules/
+bin/
+tmp/
+bench/
+results/
+scripts/perf-test/attacks/
+zarchive/
+**/testdata/**
+internal/imagemeta
+
+# Build artifacts
+coverage.out
+coverage.html
+sfpg-go-gemini
+
+# Go vendor (if present)
+vendor/
+
+# Logs and generated files
+**/*.log
+**/*.min.*
