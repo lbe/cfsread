@@ -3,13 +3,24 @@ package cfsread
 import "time"
 
 // Metrics records cache and decompression events. All methods must be safe
-// for concurrent use.
+// for concurrent use. Implement this interface to observe cache behaviour
+// for monitoring or alerting. Pass an instance via Options.Metrics; if nil,
+// NopMetrics is used.
 type Metrics interface {
+	// IncCacheHit increments the counter for cache hits.
 	IncCacheHit()
+	// IncCacheMiss increments the counter for cache misses that trigger I/O.
 	IncCacheMiss()
+	// IncCacheBypass increments the counter for entries that skip the cache
+	// because they exceed MaxBytes.
 	IncCacheBypass()
+	// IncEviction records an eviction with the given reason.
 	IncEviction(reason EvictionReason)
+	// ObserveDecompress records a completed decompression: the codec name,
+	// compressed and decompressed sizes, and wall-clock duration.
 	ObserveDecompress(name string, inBytes, outBytes int64, d time.Duration)
+	// ObserveRead records the wall-clock duration of a full cache-miss read
+	// (open + read + decompress + cache store).
 	ObserveRead(d time.Duration)
 }
 
@@ -27,9 +38,13 @@ const (
 	EvictionManual
 )
 
-// Logger outputs informational messages.
+// Logger outputs informational messages. Implement this interface to capture
+// debug and info messages from the Reader. Pass an instance via Options.Logger;
+// if nil, NopLogger is used.
 type Logger interface {
+	// Debugf logs a debug-level message with printf-style formatting.
 	Debugf(format string, args ...any)
+	// Infof logs an info-level message with printf-style formatting.
 	Infof(format string, args ...any)
 }
 

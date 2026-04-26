@@ -21,13 +21,17 @@ import (
 //go:embed testdata/*
 var exampleEmbedded embed.FS
 
-func exampleEmbedSub() fs.FS {
-	sub, _ := fs.Sub(exampleEmbedded, "testdata")
-	return sub
+func exampleEmbedSub() (fs.FS, error) {
+	return fs.Sub(exampleEmbedded, "testdata")
 }
 
 func Example_basic() {
-	src := cfsread.Source{ID: "embed", FS: exampleEmbedSub()}
+	sub, err := exampleEmbedSub()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "embed sub: %v\n", err)
+		return
+	}
+	src := cfsread.Source{ID: "embed", FS: sub}
 	r := cfsread.New(cfsread.Options{})
 
 	data, err := r.Read(context.Background(), src, "hello.txt")
@@ -38,7 +42,10 @@ func Example_basic() {
 	fmt.Printf("%s", data)
 
 	// Subsequent reads are served from the LRU cache (zero alloc).
-	_, _ = r.Read(context.Background(), src, "hello.txt")
+	if _, err := r.Read(context.Background(), src, "hello.txt"); err != nil {
+		fmt.Fprintf(os.Stderr, "cached read: %v\n", err)
+		return
+	}
 
 	// Output:
 	// hello world
@@ -57,8 +64,14 @@ func Example_withLZ4() {
 	plain := []byte("decompressed content")
 	var buf bytes.Buffer
 	w := lz4pkg.NewWriter(&buf)
-	_, _ = w.Write(plain)
-	_ = w.Close()
+	if _, err := w.Write(plain); err != nil {
+		fmt.Fprintf(os.Stderr, "lz4 write: %v\n", err)
+		return
+	}
+	if err := w.Close(); err != nil {
+		fmt.Fprintf(os.Stderr, "lz4 close: %v\n", err)
+		return
+	}
 	compressed := buf.Bytes()
 
 	if err := os.WriteFile(filepath.Join(dir, "data.lz4"), compressed, 0o600); err != nil {

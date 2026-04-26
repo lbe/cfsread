@@ -112,8 +112,8 @@ func (m *mockMetrics) ObserveRead(_ time.Duration) {
 // failDecompressor matches a magic prefix but always fails to decompress.
 type failDecompressor struct{}
 
-func (*failDecompressor) Name() string        { return "fail" }
-func (*failDecompressor) Magic() [][]byte     { return [][]byte{{0xFE, 0xDC}} }
+func (*failDecompressor) Name() string    { return "fail" }
+func (*failDecompressor) Magic() [][]byte { return [][]byte{{0xFE, 0xDC}} }
 func (*failDecompressor) Decompress(_, _ []byte) ([]byte, error) {
 	return nil, errors.New("synthetic decompress failure")
 }
@@ -146,6 +146,17 @@ func embedSub(t *testing.T) fs.FS {
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
+
+// mustRead reads and fatals on error. Reduces boilerplate in tests that
+// exercise metrics and eviction rather than error handling.
+func mustRead(ctx context.Context, t *testing.T, r *cfsread.Reader, src cfsread.Source, name string) []byte {
+	t.Helper()
+	data, err := r.Read(ctx, src, name)
+	if err != nil {
+		t.Fatalf("Read(%s, %s): %v", src.ID, name, err)
+	}
+	return data
+}
 
 func TestReader_PlainPassthrough(t *testing.T) {
 	src := cfsread.Source{ID: "test", FS: embedSub(t)}
@@ -276,11 +287,11 @@ func TestReader_SingleflightIsolatedAcrossSources(t *testing.T) {
 		src2 := cfsread.Source{ID: "src2", FS: fs2}
 
 		var (
-			wg     sync.WaitGroup
-			res1   []byte
-			res2   []byte
-			err1   error
-			err2   error
+			wg   sync.WaitGroup
+			res1 []byte
+			res2 []byte
+			err1 error
+			err2 error
 		)
 		wg.Add(2)
 		go func() {
@@ -395,13 +406,13 @@ func TestReader_InvalidateFSRemovesAllEntriesForSource(t *testing.T) {
 	src := cfsread.Source{ID: "test", FS: cfs}
 	r := cfsread.New(cfsread.Options{})
 
-	r.Read(context.Background(), src, "a.txt")
-	r.Read(context.Background(), src, "b.txt")
+	mustRead(context.Background(), t, r, src, "a.txt")
+	mustRead(context.Background(), t, r, src, "b.txt")
 
 	r.InvalidateFS("test")
 
-	r.Read(context.Background(), src, "a.txt")
-	r.Read(context.Background(), src, "b.txt")
+	mustRead(context.Background(), t, r, src, "a.txt")
+	mustRead(context.Background(), t, r, src, "b.txt")
 
 	if got := cfs.openCount("a.txt"); got != 2 {
 		t.Errorf("a.txt Open called %d times, want 2", got)
@@ -419,8 +430,8 @@ func TestReader_MetricsCacheHitAndMiss(t *testing.T) {
 	r := cfsread.New(cfsread.Options{Metrics: mm})
 	src := cfsread.Source{ID: "test", FS: memFS}
 
-	r.Read(context.Background(), src, "data.txt") // miss
-	r.Read(context.Background(), src, "data.txt") // hit
+	mustRead(context.Background(), t, r, src, "data.txt") // miss
+	mustRead(context.Background(), t, r, src, "data.txt") // hit
 
 	mm.Lock()
 	if mm.misses != 1 {
@@ -485,7 +496,7 @@ func TestReader_MetricsBypass(t *testing.T) {
 	})
 	src := cfsread.Source{ID: "test", FS: memFS}
 
-	r.Read(context.Background(), src, "big.txt")
+	mustRead(context.Background(), t, r, src, "big.txt")
 
 	mm.Lock()
 	if mm.bypasses != 1 {
@@ -509,8 +520,8 @@ func TestReader_MetricsEviction(t *testing.T) {
 	})
 	src := cfsread.Source{ID: "test", FS: memFS}
 
-	r.Read(context.Background(), src, "a.txt")
-	r.Read(context.Background(), src, "b.txt") // evicts a.txt
+	mustRead(context.Background(), t, r, src, "a.txt")
+	mustRead(context.Background(), t, r, src, "b.txt") // evicts a.txt
 
 	mm.Lock()
 	if len(mm.evictions) == 0 {
@@ -522,26 +533,70 @@ func TestReader_MetricsEviction(t *testing.T) {
 	mm.Unlock()
 }
 
-func TestReader_CloseIdempotent(t *testing.T) {
+func TestReader_CloseIdempotent(_ *testing.T) {
 	r := cfsread.New(cfsread.Options{})
-	r.Close()
-	r.Close() // must not panic
+	_ = r.Close()
+	_ = r.Close() // must not panic
 }
 
 func TestReader_ReadAfterCloseReturnsError(t *testing.T) {
 	r := cfsread.New(cfsread.Options{})
-	r.Close()
+	_ = r.Close()
 
 	src := cfsread.Source{ID: "test", FS: embedSub(t)}
 	_, err := r.Read(context.Background(), src, "hello.txt")
 	if err == nil {
 		t.Fatal("expected error after Close, got nil")
 	}
+	if !errors.Is(err, cfsread.ErrReaderClosed) {
+		t.Errorf("error = %v, want errors.Is(ErrReaderClosed)", err)
+	}
 }
 
 // ---------------------------------------------------------------------------
 // Benchmarks
 // ---------------------------------------------------------------------------
+
+func TestReader_EmptySourceIDErrors(t *testing.T) {
+	r := cfsread.New(cfsread.Options{})
+	src := cfsread.Source{ID: "", FS: embedSub(t)}
+	_, err := r.Read(context.Background(), src, "hello.txt")
+	if err == nil {
+		t.Fatal("expected error for empty source ID, got nil")
+	}
+	if !errors.Is(err, cfsread.ErrEmptySourceID) {
+		t.Errorf("error = %v, want errors.Is(ErrEmptySourceID)", err)
+	}
+	if !errors.Is(err, cfsread.ErrInvalidSource) {
+		t.Errorf("error = %v, want errors.Is(ErrInvalidSource)", err)
+	}
+}
+
+func TestReader_NilFSPanicsPrevented(t *testing.T) {
+	r := cfsread.New(cfsread.Options{})
+	src := cfsread.Source{ID: "test", FS: nil}
+	_, err := r.Read(context.Background(), src, "hello.txt")
+	if err == nil {
+		t.Fatal("expected error for nil FS, got nil")
+	}
+	if !errors.Is(err, cfsread.ErrNilSourceFS) {
+		t.Errorf("error = %v, want errors.Is(ErrNilSourceFS)", err)
+	}
+	if !errors.Is(err, cfsread.ErrInvalidSource) {
+		t.Errorf("error = %v, want errors.Is(ErrInvalidSource)", err)
+	}
+}
+
+func TestReader_NilFSDoesNotPanic(t *testing.T) {
+	defer func() {
+		if r := recover(); r != nil {
+			t.Fatalf("Read with nil FS panicked: %v", r)
+		}
+	}()
+	r := cfsread.New(cfsread.Options{})
+	src := cfsread.Source{ID: "test", FS: nil}
+	_, _ = r.Read(context.Background(), src, "hello.txt")
+}
 
 func BenchmarkReader_CacheHitZeroAllocs(b *testing.B) {
 	sub, err := fs.Sub(embedded, "testdata")

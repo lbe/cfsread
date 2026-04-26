@@ -38,9 +38,11 @@
 //
 // # Context Support
 //
-// The Read method accepts a context.Context. A cancelled context returns
-// immediately with the context's error, before performing any I/O or
-// decompression.
+// The Read method accepts a context.Context. Cancellation is checked before
+// work begins and again after the file has been read into memory (before
+// decompression output is used). An already-cancelled context returns
+// immediately. However, once I/O or decompression has started, the operation
+// runs to completion even if the context is cancelled mid-flight.
 //
 // # Cache Invalidation
 //

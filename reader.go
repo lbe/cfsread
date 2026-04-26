@@ -10,14 +10,26 @@ import (
 	"time"
 
 	"go.local/cfsread/decompress"
-	internalcache "go.local/cfsread/internal/cache"
+	"go.local/cfsread/internal/cache"
 	"golang.org/x/sync/singleflight"
+)
+
+// Sentinel errors returned by Reader methods.
+var (
+	// ErrReaderClosed is returned by Read after Close has been called.
+	ErrReaderClosed = errors.New("cfsread: reader closed")
+	// ErrInvalidSource is returned by Read when the Source is not usable.
+	ErrInvalidSource = errors.New("cfsread: invalid source")
+	// ErrEmptySourceID is returned by Read when Source.ID is empty.
+	ErrEmptySourceID = errors.New("cfsread: empty source id")
+	// ErrNilSourceFS is returned by Read when Source.FS is nil.
+	ErrNilSourceFS = errors.New("cfsread: nil source fs")
 )
 
 // Reader reads files from filesystem sources with magic-dispatch decompression,
 // an LRU byte cache, and singleflight coalescing for concurrent reads.
 type Reader struct {
-	cache    *internalcache.LRU
+	cache    *cache.LRU
 	registry *decompress.Registry
 	group    singleflight.Group
 	metrics  Metrics
@@ -60,11 +72,11 @@ func New(opts Options) *Reader {
 		l = NopLogger{}
 	}
 	r := &Reader{
-		cache: internalcache.New(internalcache.Config{
+		cache: cache.New(cache.Config{
 			MaxBytes: opts.MaxBytes,
 			MaxItems: opts.MaxEntries,
 			MaxAge:   opts.MaxIdleAge,
-			OnEvict: func(reason internalcache.EvictionReason) {
+			OnEvict: func(reason cache.EvictionReason) {
 				m.IncEviction(mapCacheEvictionReason(reason))
 			},
 		}),
@@ -78,15 +90,15 @@ func New(opts Options) *Reader {
 
 // mapCacheEvictionReason converts an internal cache eviction reason to the
 // public EvictionReason type.
-func mapCacheEvictionReason(r internalcache.EvictionReason) EvictionReason {
+func mapCacheEvictionReason(r cache.EvictionReason) EvictionReason {
 	switch r {
-	case internalcache.EvictionSize:
+	case cache.EvictionSize:
 		return EvictionSize
-	case internalcache.EvictionCount:
+	case cache.EvictionCount:
 		return EvictionCount
-	case internalcache.EvictionIdle:
+	case cache.EvictionIdle:
 		return EvictionIdle
-	case internalcache.EvictionManual:
+	case cache.EvictionManual:
 		return EvictionManual
 	default:
 		return EvictionManual
@@ -103,18 +115,32 @@ func singleflightKey(srcID, path string) string {
 	return b.String()
 }
 
-// Read returns the content of name from src, using the cache and decompressing
-// as needed. Concurrent reads of the same (src.ID, name) are coalesced via
-// singleflight.
+// Read returns the (possibly decompressed) contents of name within src.
+// The returned byte slice is owned by the cache and must not be mutated.
+//
+// On cache hit, the slice is returned directly with zero allocations.
+// On cache miss, the file is opened, read, optionally decompressed via
+// magic-byte dispatch, and stored in the cache before being returned.
+// Concurrent reads of the same (src.ID, name) are coalesced via singleflight
+// so only one goroutine performs I/O.
+//
+// Returns an error if the Reader is closed, the context is cancelled, the
+// file cannot be opened, or decompression fails.
 func (r *Reader) Read(ctx context.Context, src Source, name string) ([]byte, error) {
 	if r.closed.Load() {
-		return nil, errors.New("cfsread: reader closed")
+		return nil, ErrReaderClosed
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	if src.ID == "" {
+		return nil, fmt.Errorf("%w: %w", ErrInvalidSource, ErrEmptySourceID)
+	}
+	if src.FS == nil {
+		return nil, fmt.Errorf("%w: %w", ErrInvalidSource, ErrNilSourceFS)
+	}
 
-	key := internalcache.Key{FSName: src.ID, Path: name}
+	key := cache.Key{FSName: src.ID, Path: name}
 	if v, ok := r.cache.Get(key); ok {
 		r.metrics.IncCacheHit()
 		return v, nil
@@ -130,7 +156,10 @@ func (r *Reader) Read(ctx context.Context, src Source, name string) ([]byte, err
 	return v.([]byte), nil
 }
 
-func (r *Reader) loadAndCache(ctx context.Context, src Source, name string, key internalcache.Key) ([]byte, error) {
+func (r *Reader) loadAndCache(ctx context.Context, src Source, name string, key cache.Key) ([]byte, error) {
+	// loadAndCache performs the cache-miss path: open, read, decompress, store.
+	// It is called inside a singleflight.Do callback, so only one goroutine
+	// executes this for a given (src.ID, name) at a time.
 	r.metrics.IncCacheMiss()
 	start := time.Now()
 	defer func() { r.metrics.ObserveRead(time.Since(start)) }()
@@ -178,12 +207,14 @@ func (r *Reader) loadAndCache(ctx context.Context, src Source, name string, key 
 	return raw, nil
 }
 
-// Invalidate removes a single cached entry identified by fsName and path.
+// Invalidate removes a single cached entry identified by fsName (the
+// Source.ID) and path. Does nothing if the entry does not exist.
 func (r *Reader) Invalidate(fsName, path string) {
-	r.cache.Invalidate(internalcache.Key{FSName: fsName, Path: path})
+	r.cache.Invalidate(cache.Key{FSName: fsName, Path: path})
 }
 
-// InvalidateFS removes all cached entries for the given filesystem name.
+// InvalidateFS removes all cached entries whose Source.ID matches fsName.
+// Use this when an entire filesystem's contents have been refreshed.
 func (r *Reader) InvalidateFS(fsName string) {
 	r.cache.InvalidatePrefix(fsName)
 }

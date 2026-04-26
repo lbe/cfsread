@@ -1,6 +1,7 @@
 package decompress_test
 
 import (
+	"errors"
 	"testing"
 
 	"go.local/cfsread/decompress"
@@ -73,6 +74,9 @@ func TestRegistry_DuplicateMagicErrors(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected error for duplicate magic, got nil")
 	}
+	if !errors.Is(err, decompress.ErrDuplicateMagic) {
+		t.Errorf("error = %v, want errors.Is(ErrDuplicateMagic)", err)
+	}
 }
 
 func TestRegistry_ShortInputNoFalseMatch(t *testing.T) {
@@ -138,8 +142,75 @@ func TestRegistry_MultipleMagicsPerDecompressor(t *testing.T) {
 
 	// Duplicate across multi-magics should error
 	d2 := &fakeDecompressor{name: "other", magics: [][]byte{{0xFD, 0x37}}}
-	if err := r.Register(d2); err == nil {
+	err := r.Register(d2)
+	if err == nil {
 		t.Fatal("expected error for conflicting magic across decompressors")
 	}
+	if !errors.Is(err, decompress.ErrDuplicateMagic) {
+		t.Errorf("error = %v, want errors.Is(ErrDuplicateMagic)", err)
+	}
 
+}
+
+func TestRegistry_NilDecompressorErrors(t *testing.T) {
+	r := decompress.NewRegistry()
+	err := r.Register(nil)
+	if err == nil {
+		t.Fatal("expected error for nil decompressor, got nil")
+	}
+	if !errors.Is(err, decompress.ErrNilDecompressor) {
+		t.Errorf("error = %v, want errors.Is(ErrNilDecompressor)", err)
+	}
+}
+
+func TestRegistry_NoMagicErrors(t *testing.T) {
+	r := decompress.NewRegistry()
+	d := &fakeDecompressor{name: "empty", magics: nil}
+	err := r.Register(d)
+	if err == nil {
+		t.Fatal("expected error for zero magics, got nil")
+	}
+	if !errors.Is(err, decompress.ErrNoMagic) {
+		t.Errorf("error = %v, want errors.Is(ErrNoMagic)", err)
+	}
+}
+
+func TestRegistry_EmptyMagicEntryErrors(t *testing.T) {
+	r := decompress.NewRegistry()
+	d := &fakeDecompressor{name: "bad", magics: [][]byte{{0x01}, {}}}
+	err := r.Register(d)
+	if err == nil {
+		t.Fatal("expected error for empty magic entry, got nil")
+	}
+	if !errors.Is(err, decompress.ErrEmptyMagic) {
+		t.Errorf("error = %v, want errors.Is(ErrEmptyMagic)", err)
+	}
+}
+
+func TestRegistry_ImmutabilityAfterRegistration(t *testing.T) {
+	r := decompress.NewRegistry()
+	magic := []byte{0xAA, 0xBB}
+	d := &fakeDecompressor{name: "mutable", magics: [][]byte{magic}}
+	if err := r.Register(d); err != nil {
+		t.Fatalf("register: %v", err)
+	}
+
+	// Mutate the original slice after registration.
+	magic[0] = 0xFF
+	magic[1] = 0xFF
+
+	// Match should still find the original magic.
+	got := r.Match([]byte{0xAA, 0xBB, 0xCC})
+	if got == nil {
+		t.Fatal("expected match with original magic after mutation, got nil")
+	}
+	if got.Name() != "mutable" {
+		t.Fatalf("expected mutable, got %s", got.Name())
+	}
+
+	// Mutated magic should NOT match.
+	got2 := r.Match([]byte{0xFF, 0xFF, 0xCC})
+	if got2 != nil {
+		t.Fatalf("expected no match with mutated magic, got %s", got2.Name())
+	}
 }

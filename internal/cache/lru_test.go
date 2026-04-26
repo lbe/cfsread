@@ -33,8 +33,10 @@ func TestLRU_EvictsLeastRecentlyUsedByCount(t *testing.T) {
 	c.Put(cache.Key{FSName: "fs", Path: "/b"}, []byte("b"))
 	c.Put(cache.Key{FSName: "fs", Path: "/c"}, []byte("c"))
 
-	// Access /a so it is most-recently-used
-	_, _ = c.Get(cache.Key{FSName: "fs", Path: "/a"})
+	// Access /a so it is most-recently-used.
+	if _, ok := c.Get(cache.Key{FSName: "fs", Path: "/a"}); !ok {
+		t.Fatal("Get /a: expected hit")
+	}
 
 	// Inserting 4th item should evict /b (least recently used after /a access)
 	c.Put(cache.Key{FSName: "fs", Path: "/d"}, []byte("d"))
@@ -129,6 +131,22 @@ func TestLRU_InvalidatePrefixRemovesAllEntriesForFSName(t *testing.T) {
 	if c.Len() != 1 {
 		t.Fatalf("expected len 1, got %d", c.Len())
 	}
+}
+
+func TestLRU_PassiveAgeEvictionOnGet(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := cache.New(cache.Config{MaxAge: time.Minute})
+
+		c.Put(cache.Key{FSName: "fs", Path: "k"}, []byte("v"))
+
+		// Advance time past MaxAge.
+		time.Sleep(2 * time.Minute)
+
+		// Get should detect the expired entry, remove it, and return a miss.
+		if _, ok := c.Get(cache.Key{FSName: "fs", Path: "k"}); ok {
+			t.Fatal("expected expiry on Get")
+		}
+	})
 }
 
 func TestLRU_LazySweepOnPutReclaimsBytes(t *testing.T) {
@@ -227,6 +245,6 @@ func BenchmarkLRU_GetHitZeroAllocs(b *testing.B) {
 	b.ResetTimer()
 
 	for i := 0; i < b.N; i++ {
-		_, _ = c.Get(key)
+		_, _ = c.Get(key) // benchmark body: error impossible by construction
 	}
 }

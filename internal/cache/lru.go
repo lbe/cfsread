@@ -1,5 +1,10 @@
 // Package cache provides an in-memory LRU bounded by total byte size,
-// item count, and entry age.
+// item count, and entry age. Age eviction is passive: expired entries are
+// removed on access (Get) and during bounded incremental sweeps on Put.
+// No background goroutines are used.
+//
+// This package is internal to cfsread and not intended for direct use
+// outside the module.
 package cache
 
 import (
@@ -28,13 +33,23 @@ type Key struct {
 	Path   string
 }
 
-// Config controls the behaviour of the LRU cache.
+// Config controls the behaviour of the LRU cache. Zero-value fields
+// mean that dimension is unlimited.
 type Config struct {
+	// MaxBytes is the maximum total decompressed bytes across all entries.
+	// When exceeded, the least-recently-used entry is evicted.
 	MaxBytes int64
+	// MaxItems caps the number of cached entries.
 	MaxItems int
-	MaxAge   time.Duration
-	Now      func() time.Time // nil → time.Now
-	OnEvict  func(reason EvictionReason)
+	// MaxAge is the maximum idle duration before an entry becomes eligible
+	// for eviction. Expired entries are reclaimed lazily during Get and Put.
+	MaxAge time.Duration
+	// Now returns the current time. nil defaults to time.Now. Override in
+	// tests for deterministic time advancement with synctest.
+	Now func() time.Time
+	// OnEvict is called (under the LRU mutex) whenever an entry is removed
+	// for any reason except overwrite. nil means no callback.
+	OnEvict func(reason EvictionReason)
 }
 
 type entry struct {
@@ -57,6 +72,8 @@ type LRU struct {
 }
 
 // New creates a new LRU cache using the supplied configuration.
+// The internal map is preallocated with capacity matching MaxItems
+// (or 64 if unlimited).
 func New(cfg Config) *LRU {
 	capHint := cfg.MaxItems
 	if capHint <= 0 {
@@ -74,8 +91,10 @@ func New(cfg Config) *LRU {
 	}
 }
 
-// Get retrieves the value for key. Returns nil, false on miss.
-// Zero allocation on cache hit.
+// Get retrieves the value for key. Returns the cached byte slice and true
+// on hit, or nil, false on miss. Zero allocation on cache hit — the
+// returned slice is shared with the cache and must not be mutated.
+// If the entry has exceeded MaxAge, it is evicted and a miss is returned.
 func (c *LRU) Get(key Key) ([]byte, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -99,6 +118,11 @@ func (c *LRU) Get(key Key) ([]byte, bool) {
 }
 
 // Put inserts or replaces a value in the cache, then evicts as needed.
+// If the key already exists, the old entry is silently replaced without
+// triggering OnEvict. After insertion, the cache evicts in this order:
+//  1. Lazy sweep of expired entries (if MaxAge is set)
+//  2. Count-based eviction of the least-recently-used tail
+//  3. Byte-size-based eviction of the least-recently-used tail
 func (c *LRU) Put(key Key, value []byte) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -145,7 +169,7 @@ func (c *LRU) lazySweep() {
 	}
 	now := c.now()
 
-	// Sweep at most min(8, len/16+1) elements
+	// Sweep at most min(8, len/16+1) elements from the tail end of the list.
 	steps := c.ll.Len()/16 + 1
 	if steps > 8 {
 		steps = 8
@@ -161,11 +185,9 @@ func (c *LRU) lazySweep() {
 			return
 		}
 
-		// Check if sweepIx is still a valid list element by verifying
-		// the list's length is non-zero and sweepIx can reach the front.
-		// A simpler approach: check Prev/Next; if sweepIx was removed,
-		// its Prev and Next are nil, but the list root's Prev/Next
-		// would differ. We use a sentinel check instead.
+		// Use the items map as authority: if sweepIx was removed, its key
+		// was deleted from the map, so elementInList returns false and we
+		// re-anchor to the list tail.
 		if !c.elementInList(c.sweepIx) {
 			c.sweepIx = c.ll.Back()
 			if c.sweepIx == nil {
@@ -186,18 +208,15 @@ func (c *LRU) lazySweep() {
 }
 
 // elementInList checks whether e is still an element of c.ll.
-// After removal, a list.Element has both Prev() and Next() as nil,
-// but so does a singleton's neighbors. We check by walking from the
-// element toward the front and seeing if we reach the root sentinel.
+//
+// After removal, a list.Element has both Prev() and Next() as nil.
+// Rather than walking the list, we use the items map as the authority:
+// a removed element's key is deleted from the map, so if the key still
+// maps to this element, it is still valid.
 func (c *LRU) elementInList(e *list.Element) bool {
 	if e == nil {
 		return false
 	}
-	// Walk forward; if we reach a nil before finding the front sentinel,
-	// the element has been removed. The front of the list has Prev() == nil
-	// (the root sentinel). If e.Prev() is nil and e is not the front
-	// element, something is off. The simplest reliable check: see if the
-	// key still maps to this element.
 	ent := e.Value.(*entry)
 	return c.items[ent.key] == e
 }
@@ -227,7 +246,8 @@ func (c *LRU) removeElement(elem *list.Element, reason EvictionReason) {
 	}
 }
 
-// Invalidate removes a single entry. Fires OnEvict(EvictionManual) if found.
+// Invalidate removes a single entry by key. Fires OnEvict(EvictionManual)
+// if the entry exists. Does nothing if the key is not present.
 func (c *LRU) Invalidate(key Key) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -237,7 +257,7 @@ func (c *LRU) Invalidate(key Key) {
 	}
 }
 
-// InvalidatePrefix removes all entries whose key matches fsName.
+// InvalidatePrefix removes all entries whose Key.FSName matches fsName.
 // Fires OnEvict(EvictionManual) for each removed entry.
 func (c *LRU) InvalidatePrefix(fsName string) {
 	c.mu.Lock()

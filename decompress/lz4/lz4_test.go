@@ -1,3 +1,4 @@
+//nolint:gosec
 package lz4_test
 
 import (
@@ -89,7 +90,60 @@ func TestLZ4_CorruptInputReturnsError(t *testing.T) {
 	}
 }
 
+func TestLZ4_DecompressWithPreallocatedDstFewerAllocs(t *testing.T) {
+	original := []byte("allocation check data for lz4 decompression")
+	var buf bytes.Buffer
+	w := lz4pkg.NewWriter(&buf)
+	if _, err := w.Write(original); err != nil {
+		t.Fatalf("lz4 write: %v", err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatalf("lz4 close: %v", err)
+	}
+	compressed := buf.Bytes()
+
+	d := lz4.New()
+
+	allocsWithoutDst := testing.AllocsPerRun(10, func() {
+		_, _ = d.Decompress(nil, compressed) // valid data by construction
+	})
+
+	dst := make([]byte, 0, len(compressed)*10)
+	allocsWithDst := testing.AllocsPerRun(10, func() {
+		_, _ = d.Decompress(dst, compressed) // valid data by construction
+	})
+
+	if allocsWithDst >= allocsWithoutDst {
+		t.Errorf("expected fewer allocs with pre-allocated dst (%.0f) than without (%.0f)",
+			allocsWithDst, allocsWithoutDst)
+	}
+}
+
 func TestLZ4_ImplementsDecompressInterface(_ *testing.T) {
 	// Compile-time check.
 	var _ decompress.Decompressor = lz4.New()
+}
+
+func TestLZ4_MagicReturnsFreshCopy(t *testing.T) {
+	d := lz4.New()
+	m1 := d.Magic()
+	m2 := d.Magic()
+
+	// Must be different slice instances.
+	if &m1[0] == &m2[0] {
+		t.Fatal("Magic() returned the same outer slice; want a fresh copy")
+	}
+
+	// Mutate one and verify the other is unchanged.
+	m1[0][0] = 0xFF
+	if m2[0][0] == 0xFF {
+		t.Fatal("mutation of one Magic() result affected a subsequent call")
+	}
+
+	// Fresh call should still return canonical magic.
+	m3 := d.Magic()
+	want := []byte{0x04, 0x22, 0x4D, 0x18}
+	if !bytes.Equal(m3[0], want) {
+		t.Errorf("after mutation, Magic() = %x, want %x", m3[0], want)
+	}
 }
