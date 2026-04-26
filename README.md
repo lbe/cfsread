@@ -1,0 +1,160 @@
+# cfsread
+
+Cached file reader with transparent decompression and singleflight coalescing for Go.
+
+## What it does
+
+`cfsread` reads files from any `io/fs.FS` source, transparently decompresses them based on magic-byte detection, and caches results in a bounded LRU cache. Concurrent reads of the same file are coalesced via singleflight so only one goroutine performs I/O.
+
+Designed for high-throughput, read-mostly workloads — static asset serving, configuration loading, template rendering — where the same files are read repeatedly.
+
+## Installation
+
+```bash
+go get go.local/cfsread
+```
+
+## Quick start
+
+```go
+package main
+
+import (
+    "context"
+    "embed"
+    "fmt"
+    "io/fs"
+
+    "go.local/cfsread"
+    "go.local/cfsread/decompress"
+    "go.local/cfsread/decompress/lz4"
+)
+
+//go:embed static/*
+var embedded embed.FS
+
+func main() {
+    sub, _ := fs.Sub(embedded, "static")
+    src := cfsread.Source{ID: "app", FS: sub}
+
+    // Register decompressors (optional — plain files pass through).
+    reg := decompress.NewRegistry()
+    _ = reg.Register(lz4.New())
+
+    r := cfsread.New(cfsread.Options{
+        MaxEntries: 1000,
+        Registry:   reg,
+    })
+    defer r.Close()
+
+    data, err := r.Read(context.Background(), src, "index.html")
+    if err != nil {
+        panic(err)
+    }
+    fmt.Println(string(data))
+}
+```
+
+## Sources
+
+A `Source` pairs an `io/fs.FS` with a stable string ID used for cache namespacing.
+
+```go
+// embed.FS
+src := cfsread.Source{ID: "embed", FS: myEmbedFS}
+
+// os.Root — confined to a directory, rejects traversal and symlink escapes
+src, closer, err := cfsread.NewRootSource("disk", "/var/data")
+defer closer.Close()
+```
+
+## Cache configuration
+
+```go
+r := cfsread.New(cfsread.Options{
+    MaxBytes:   1 << 20, // entries > 1 MB bypass the cache
+    MaxEntries: 500,     // cap at 500 cached items
+    MaxIdleAge: 10 * time.Minute, // evict entries idle > 10 min
+})
+```
+
+## Invalidation
+
+```go
+// Remove one cached entry.
+r.Invalidate("disk", "config.yaml")
+
+// Remove all entries for a filesystem.
+r.InvalidateFS("disk")
+```
+
+## Observability
+
+Implement the `Metrics` and/or `Logger` interfaces to observe cache behaviour:
+
+```go
+type Metrics interface {
+    IncCacheHit()
+    IncCacheMiss()
+    IncCacheBypass()
+    IncEviction(reason EvictionReason)
+    ObserveDecompress(name string, inBytes, outBytes int64, d time.Duration)
+    ObserveRead(d time.Duration)
+}
+
+type Logger interface {
+    Debugf(format string, args ...any)
+    Infof(format string, args ...any)
+}
+```
+
+Pass them via `Options.Metrics` and `Options.Logger`. No-op implementations (`NopMetrics`, `NopLogger`) are used by default.
+
+## Plugin authoring
+
+Implement the `decompress.Decompressor` interface and register it:
+
+```go
+package zstd
+
+type Decompressor struct{}
+
+func (Decompressor) Name() string           { return "zstd" }
+func (Decompressor) Magic() [][]byte        { return [][]byte{{0x28, 0xB5, 0x2F, 0xFD}} }
+func (Decompressor) Decompress(dst, src []byte) ([]byte, error) {
+    // decompress src into dst, reusing dst's capacity if possible
+    // ...
+}
+
+// Registration:
+reg := decompress.NewRegistry()
+reg.Register(zstd.Decompressor{})
+```
+
+Requirements:
+- Implementations must be safe for concurrent use.
+- `Magic` must return at least one byte sequence.
+- If two decompressors share a magic prefix, `Register` returns an error.
+
+## Performance notes
+
+- **Zero-alloc cache hits**: Once a file is cached, `Read` returns the cached byte slice without allocation. The cache stores the decompressed result directly.
+- **Singleflight coalescing**: Concurrent reads of the same `(source ID, path)` pair share a single in-flight I/O + decompression call. Other goroutines await the result.
+- **Lazy eviction**: Idle-age eviction is checked on access rather than via a background timer, avoiding goroutine overhead.
+
+## API overview
+
+| Type / Function | Description |
+|---|---|
+| `Reader` | Core cached reader (thread-safe) |
+| `Reader.Read(ctx, src, name)` | Read a file, using cache and decompression |
+| `Reader.Invalidate(fsName, path)` | Remove one cached entry |
+| `Reader.InvalidateFS(fsName)` | Remove all entries for a filesystem |
+| `Reader.Close()` | Mark reader as closed |
+| `Source` | `io/fs.FS` + string ID pair |
+| `NewRootSource(id, dir)` | Confined `os.Root` source |
+| `Options` | Cache bounds, registry, metrics, logger |
+| `decompress.Registry` | Magic-byte dispatch table |
+| `decompress.Decompressor` | Plugin interface |
+| `lz4.Decompressor` | Official LZ4 frame-format plugin |
+| `Metrics` / `Logger` | Observation interfaces |
