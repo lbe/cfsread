@@ -1,0 +1,41 @@
+package assetcompress
+
+import "bytes"
+
+// knownCompressedMagic lists magic byte sequences for well-known compressed
+// formats. Files starting with any of these are skipped.
+var knownCompressedMagic = [][]byte{
+	// rar v5
+	{0x52, 0x61, 0x72, 0x21, 0x1A, 0x07, 0x01, 0x00},
+	// xz
+	{0xFD, 0x37, 0x7A, 0x58, 0x5A, 0x00},
+	// 7z
+	{0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C},
+	// rar v1.5+
+	{0x52, 0x61, 0x72, 0x21, 0x1C, 0x07},
+	// zstd
+	{0x28, 0xB5, 0x2F, 0xFD},
+	// lz4 frame
+	{0x04, 0x22, 0x4D, 0x18},
+	// zip / jar / apk
+	{0x50, 0x4B, 0x03, 0x04},
+	// bzip2 ("BZh")
+	{0x42, 0x5A, 0x68},
+	// gzip
+	{0x1F, 0x8B},
+	// zlib (valid 2-byte headers: CM=8, CINFO=7, FCHECK varies)
+	{0x78, 0x01},
+	{0x78, 0x5E},
+	{0x78, 0x9C},
+	{0x78, 0xDA},
+}
+
+// isCompressed reports whether head starts with a known compressed-format magic.
+func isCompressed(head []byte) bool {
+	for _, m := range knownCompressedMagic {
+		if bytes.HasPrefix(head, m) {
+			return true
+		}
+	}
+	return false
+}

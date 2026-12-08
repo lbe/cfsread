@@ -96,7 +96,7 @@ func TestIntegration_EndToEnd_PlainAndLZ4(t *testing.T) {
 	}
 	r := cfsread.New(cfsread.Options{Registry: reg, Metrics: mm})
 
-	// Read #1: plain file from embed.FS → passthrough.
+	// Read #1: a plain file from embed.FS passes through unchanged.
 	data, err := r.Read(context.Background(), embedSrc, "hello.txt")
 	if err != nil {
 		t.Fatalf("Read embed hello.txt: %v", err)
@@ -105,7 +105,7 @@ func TestIntegration_EndToEnd_PlainAndLZ4(t *testing.T) {
 		t.Errorf("embed hello.txt = %q, want %q", got, "hello world\n")
 	}
 
-	// Read #2: LZ4 file from os.Root → decompress.
+	// Read #2: an LZ4 file from os.Root is decompressed.
 	data, err = r.Read(context.Background(), osSrc, "data.lz4")
 	if err != nil {
 		t.Fatalf("Read root data.lz4: %v", err)
@@ -114,7 +114,7 @@ func TestIntegration_EndToEnd_PlainAndLZ4(t *testing.T) {
 		t.Errorf("root data.lz4 = %q, want %q", data, lz4Plain)
 	}
 
-	// Read #3: same LZ4 file again → cache hit.
+	// Read #3: the same LZ4 file again is a cache hit.
 	data, err = r.Read(context.Background(), osSrc, "data.lz4")
 	if err != nil {
 		t.Fatalf("Read root data.lz4 (cached): %v", err)
@@ -244,7 +244,7 @@ func TestIntegration_ConcurrentMultiSource(t *testing.T) {
 		}
 		wg.Wait()
 
-		// Verify correctness — no data corruption.
+		// Verify that every read returned the expected bytes.
 		for _, res := range results {
 			if res.err != nil {
 				t.Errorf("Read(%s, %s): %v", res.srcID, res.name, res.err)

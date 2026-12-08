@@ -119,8 +119,8 @@ func Example_rootSource() {
 		return
 	}
 
-	// NewRootSource confines reads to dir — path traversal and symlink
-	// escapes are rejected by the operating system.
+	// NewRootSource confines reads to dir. The operating system rejects
+	// path traversal and symlink escapes.
 	src, closer, err := cfsread.NewRootSource("app-data", dir)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "root source: %v\n", err)
@@ -151,7 +151,7 @@ func Example_invalidation() {
 	data, _ := r.Read(context.Background(), src, "config.txt")
 	fmt.Printf("first read: %s\n", data)
 
-	// External change — update the underlying file.
+	// Change the underlying file outside the reader.
 	memFS.files["config.txt"] = []byte("v2")
 
 	// Cache still holds the old data.

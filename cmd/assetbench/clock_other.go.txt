@@ -1,0 +1,13 @@
+//go:build !windows
+
+package main
+
+import "time"
+
+var epoch = time.Now()
+
+// now returns a timestamp in nanoseconds on the monotonic clock.
+func now() int64 { return int64(time.Since(epoch)) }
+
+// since returns the time elapsed after a timestamp from now.
+func since(start int64) time.Duration { return time.Duration(now() - start) }

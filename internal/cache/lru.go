@@ -29,8 +29,10 @@ const (
 
 // Key identifies a cached entry by filesystem name and path.
 type Key struct {
+	// FSName is the Source.ID that namespaces the entry.
 	FSName string
-	Path   string
+	// Path is the file path within that source.
+	Path string
 }
 
 // Config controls the behaviour of the LRU cache. Zero-value fields
@@ -92,7 +94,7 @@ func New(cfg Config) *LRU {
 }
 
 // Get retrieves the value for key. Returns the cached byte slice and true
-// on hit, or nil, false on miss. Zero allocation on cache hit — the
+// on hit, or nil, false on miss. A cache hit does not allocate. The
 // returned slice is shared with the cache and must not be mutated.
 // If the entry has exceeded MaxAge, it is evicted and a miss is returned.
 func (c *LRU) Get(key Key) ([]byte, bool) {

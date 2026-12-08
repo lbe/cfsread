@@ -1,22 +1,25 @@
 name: CI
 on: [push, pull_request, workflow_dispatch]
 
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+
 jobs:
-  lint-and-test:
+  lint:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Set up Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@v7
         with:
           go-version: "1.26.0"
           cache: true
 
       - name: Set up Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
-          node-version: "20"
+          node-version: "24"
           cache: "npm"
 
       - name: Install Dependencies
@@ -36,12 +39,66 @@ jobs:
           test -z "$(gofmt -l .)"
           npx prettier --check .
 
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      # Windows runners convert LF to CRLF on checkout, which changes test fixtures.
+      - name: Keep LF line endings
+        run: git config --global core.autocrlf false
+
+      - uses: actions/checkout@v7
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version: "1.26.0"
+          cache: true
+
       - name: Run Tests (Coverage)
         run: go test ./... -race -count=1 -coverprofile=coverage.out
 
       - name: Upload Coverage
-        uses: codecov/codecov-action@v4
+        if: matrix.os == 'ubuntu-latest'
+        uses: codecov/codecov-action@v7
         with:
           files: coverage.out
           fail_ci_if_error: false
           token: ${{ secrets.CODECOV_TOKEN }}
+
+  bench:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version: "1.26.0"
+          cache: true
+
+      - name: Run Asset Benchmark
+        run: go run ./cmd/assetbench -samples 1
+
+  test-freebsd:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Run Tests in a FreeBSD VM
+        uses: vmactions/freebsd-vm@v1
+        with:
+          prepare: |
+            fetch -q -o /tmp/go.tar.gz https://go.dev/dl/go1.26.0.freebsd-amd64.tar.gz
+            tar -C /usr/local -xzf /tmp/go.tar.gz
+          run: |
+            export PATH=/usr/local/go/bin:$PATH
+            go version
+            go test ./... -race -count=1

@@ -12,14 +12,20 @@ Cached file reader with transparent decompression and singleflight coalescing fo
 
 ## What it does
 
-`cfsread` reads files from any `io/fs.FS` source, transparently decompresses them based on magic-byte detection, and caches results in a bounded LRU cache. Concurrent reads of the same file are coalesced via singleflight so only one goroutine performs I/O.
+`cfsread` reads files from any `io/fs.FS` source, decompresses them based on magic-byte detection, and caches the results in a bounded LRU cache. Singleflight coalesces concurrent reads of the same file, so only one goroutine performs the I/O.
 
-Designed for high-throughput, read-mostly workloads — static asset serving, configuration loading, template rendering — where the same files are read repeatedly.
+It is designed for read-mostly workloads that read the same files repeatedly, such as static assets and templates.
 
 ## Installation
 
 ```bash
 go get github.com/lbe/cfsread
+```
+
+To install the asset compressor:
+
+```bash
+go install github.com/lbe/cfsread/cmd/cfsread-compress@latest
 ```
 
 ## Quick start
@@ -48,7 +54,7 @@ func main() {
     }
     src := cfsread.Source{ID: "app", FS: sub}
 
-    // Register decompressors (optional — plain files pass through).
+    // Registering decompressors is optional. Plain files pass through.
     reg := decompress.NewRegistry()
     if err := reg.Register(lz4.New()); err != nil {
         panic(err)
@@ -73,10 +79,10 @@ func main() {
 A `Source` pairs an `io/fs.FS` with a stable string ID used for cache namespacing. The ID must be non-empty and unique per logical filesystem.
 
 ```go
-// embed.FS — construct directly.
+// For an embed.FS, construct the Source directly.
 src := cfsread.Source{ID: "embed", FS: myEmbedFS}
 
-// os.Root — confined to a directory, rejects traversal and symlink escapes.
+// NewRootSource confines reads to a directory and rejects traversal and symlink escapes.
 src, closer, err := cfsread.NewRootSource("disk", "/var/data")
 if err != nil {
     // handle error
@@ -108,7 +114,7 @@ r.InvalidateFS("disk")
 
 ## Observability
 
-Implement the `Metrics` and/or `Logger` interfaces to observe cache behaviour:
+Implement `Metrics`, `Logger`, or both to observe the cache:
 
 ```go
 type Metrics interface {
@@ -128,35 +134,36 @@ type Logger interface {
 
 Pass them via `Options.Metrics` and `Options.Logger`. No-op implementations (`NopMetrics`, `NopLogger`) are used by default.
 
-## Plugin authoring
+## Optional Zstd decoding
 
-Implement the `decompress.Decompressor` interface and register it:
+Import `github.com/lbe/cfsread/decompress/zstd` and register it alongside LZ4 when constructing an asset reader. The caller owns the decoder and closes it after the final read.
 
 ```go
-package zstd
-
-type Decompressor struct{}
-
-func (Decompressor) Name() string    { return "zstd" }
-func (Decompressor) Magic() [][]byte { return [][]byte{{0x28, 0xB5, 0x2F, 0xFD}} }
-func (Decompressor) Decompress(dst, src []byte) ([]byte, error) {
-    // decompress src into dst, reusing dst's capacity if possible
-    // ...
-}
-
-// Registration:
 reg := decompress.NewRegistry()
-if err := reg.Register(zstd.Decompressor{}); err != nil {
-    // handle validation error (nil decompressor, empty/duplicate magic, etc.)
+if err := reg.Register(lz4.New()); err != nil {
+    return err
 }
+decoder, err := zstd.New(zstd.Options{})
+if err != nil {
+    return err
+}
+defer decoder.Close()
+if err := reg.Register(decoder); err != nil {
+    return err
+}
+reader := cfsread.New(cfsread.Options{Registry: reg})
 ```
 
-Requirements:
+Zstd detection requires the standard frame prefix at the start of the file. The plugin defaults to a 64 MiB decoded-size limit and a 64 MiB frame window. These limits are separate from the reader's cache bounds. By default the plugin runs at most four decodes at once, or fewer when `GOMAXPROCS` is lower. Set `zstd.Options.Concurrency` to change it. A call that finds every slot busy waits and cannot be cancelled.
+
+## Plugin authoring
+
+Implement the `decompress.Decompressor` interface and register your implementation with a `decompress.Registry`.
 
 - Implementations must be safe for concurrent use.
 - `Magic` must return at least one non-empty byte sequence.
 - If two decompressors share a magic prefix, `Register` returns an error.
-- Magic bytes are defensively copied at registration — mutation after `Register` has no effect.
+- `Register` copies the magic bytes, so later changes to the returned slices have no effect.
 
 ## Error handling
 
@@ -178,10 +185,13 @@ The `decompress` package also exports sentinel errors for registration validatio
 
 ## Performance characteristics
 
-- **Zero-alloc cache hits**: Once a file is cached, `Read` returns the cached byte slice without allocation. The caller must not mutate the returned slice.
-- **Singleflight coalescing**: Concurrent reads of the same `(source ID, path)` pair share a single in-flight I/O + decompression call. Other goroutines await the result.
-- **Lazy eviction**: Idle-age eviction is checked on access rather than via a background timer, avoiding goroutine overhead.
-- **Read buffer preallocation**: `Stat` size is used to preallocate the read buffer, avoiding incremental growth on cache misses.
+- **Zero-alloc cache hits.** Once a file is cached, `Read` returns the cached byte slice without allocating. The caller must not mutate the returned slice.
+- **Singleflight coalescing.** Concurrent reads of the same `(source ID, path)` pair share one call that opens, reads, and decompresses the file. The other goroutines wait for its result.
+- **Lazy eviction.** The cache checks idle age on access. It runs no background timer or goroutine.
+- **Read buffer preallocation.** On a cache miss, `Read` sizes its read buffer from `Stat`.
+- **LZ4 size hints.** `cfsread-compress` writes the decoded size into each LZ4 frame. The LZ4 plugin uses sizes up to 8 MiB to allocate its output once.
+
+See [compression benchmarks](docs/COMPRESSION-BENCHMARKS.md) for measured LZ4 and Zstd sizes, latency, and memory.
 
 ## API overview
 
@@ -198,20 +208,41 @@ The `decompress` package also exports sentinel errors for registration validatio
 | `decompress.Registry`             | Magic-byte dispatch table                  |
 | `decompress.Decompressor`         | Plugin interface                           |
 | `lz4.Decompressor`                | Official LZ4 frame-format plugin           |
+| `zstd.Decompressor`               | Optional Zstandard frame-format plugin     |
 | `Metrics` / `Logger`              | Observation interfaces                     |
 
-## Pre-compressing assets with cfsread-lz4
+## Pre-compressing assets
 
-The `cfsread-lz4` command recursively compresses files in a directory using LZ4 frame format, preserving file names. This is intended for use as a `go:generate` directive in consuming applications:
+The `cfsread-compress` command compresses assets in place using LZ4 by default. Choose Zstd with `-codec=zstd` and register the matching decoder in your application.
 
 ```go
-//go:generate go run github.com/lbe/cfsread/cmd/cfsread-lz4 ./assets
+//go:generate go run github.com/lbe/cfsread/cmd/cfsread-compress -codec=zstd ./assets
 ```
 
-When the LZ4 decompressor is registered in the `Reader`, these files are transparently decompressed on read — no special handling needed in application code. Files already compressed in a known format (gzip, bzip2, xz, zstd, zip, etc.) are skipped automatically.
+The deprecated `cfsread-lz4` command still works. To migrate an existing directive, replace the command path with `github.com/lbe/cfsread/cmd/cfsread-compress`. LZ4 is the default codec. The new command writes the decoded size into each LZ4 frame, so its output bytes differ from `cfsread-lz4` output. To switch codecs, regenerate from the original assets. The command skips files that are already compressed.
 
-See [cmd/cfsread-lz4/README.md](cmd/cfsread-lz4/README.md) for full documentation.
+See [cfsread-compress](cmd/cfsread-compress/README.md) for usage and skip rules.
 
 ## Architecture
 
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for package layout, data flow diagrams, and internal design.
+
+## Development
+
+Run the development tasks from the repository root with `go tool mage`. Go uses the Mage version pinned in `go.mod`.
+
+| Command                  | Task                                                  |
+| ------------------------ | ----------------------------------------------------- |
+| `go tool mage -l`        | List available targets                                |
+| `go tool mage test`      | Run tests with coverage                               |
+| `go tool mage testRace`  | Run tests with the race detector                      |
+| `go tool mage lint`      | Run golangci-lint                                     |
+| `go tool mage format`    | Format files with gofmt and Prettier                  |
+| `go tool mage bench`     | Run benchmarks with memory statistics                 |
+| `go tool mage check`     | Run formatting, lint, and race tests in order         |
+| `go tool mage clean`     | Clear the Go test cache                               |
+| `go tool mage distClean` | Clear the test cache and remove local build artifacts |
+
+Run `npm ci` once to install Prettier for `format` and `check`. The `format` and `check` targets rewrite files in place. The `lint` and `check` targets require `golangci-lint` on your PATH. See [Go race detector requirements](https://go.dev/doc/articles/race_detector#requirements) for supported platforms and C compiler requirements.
+
+The `cmd/assetbench` benchmark runner is separate from the Mage targets. See [compression benchmarks](docs/COMPRESSION-BENCHMARKS.md) for its options.

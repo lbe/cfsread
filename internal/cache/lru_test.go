@@ -63,7 +63,7 @@ func TestLRU_EvictsBySizeBytes(t *testing.T) {
 
 	c.Put(cache.Key{FSName: "fs", Path: "/a"}, []byte("12345")) // 5 bytes
 	c.Put(cache.Key{FSName: "fs", Path: "/b"}, []byte("67890")) // 5 bytes = 10 total
-	c.Put(cache.Key{FSName: "fs", Path: "/c"}, []byte("abcde")) // 5 bytes → must evict
+	c.Put(cache.Key{FSName: "fs", Path: "/c"}, []byte("abcde")) // 5 bytes, which must evict /a
 
 	// /a should have been evicted (tail after inserting /c)
 	if _, ok := c.Get(cache.Key{FSName: "fs", Path: "/a"}); ok {
@@ -166,7 +166,7 @@ func TestLRU_LazySweepOnPutReclaimsBytes(t *testing.T) {
 		// Advance time past MaxAge
 		time.Sleep(2 * time.Minute)
 
-		// Trigger lazy sweep via Put — should reclaim expired entries
+		// Put triggers the lazy sweep, which should reclaim expired entries.
 		c.Put(cache.Key{FSName: "fs", Path: "/new"}, []byte("fresh"))
 
 		if _, ok := c.Get(cache.Key{FSName: "fs", Path: "/old"}); ok {

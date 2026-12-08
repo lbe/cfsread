@@ -5,14 +5,21 @@
 ```
 github.com/lbe/cfsread
 ├── cfsread (root)          # Reader, Source, Options, observability
-├── decompress/             # Decompressor interface + Registry
-│   └── lz4/                # LZ4 frame-format plugin
-└── internal/
-    ├── cache/              # Bounded LRU cache
-    └── leakcheck/          # Test-only goroutine leak detection
+├── decompress/             # Decompressor interface and Registry
+│   ├── lz4/                # LZ4 frame-format plugin
+│   └── zstd/               # Opt-in Zstandard frame-format plugin
+├── cmd/
+│   ├── assetbench/         # Optional benchmark runner for pinned corpora
+│   ├── cfsread-compress/   # Asset compressor for LZ4 or Zstd
+│   └── cfsread-lz4/        # Deprecated LZ4-only asset compressor
+├── internal/
+│   ├── assetcompress/      # Shared walk and in-place replacement for the commands
+│   ├── cache/              # Bounded LRU cache
+│   └── leakcheck/          # Test-only goroutine leak detection
+└── magefiles/              # Mage development tasks
 ```
 
-All packages except `internal/` are exported and usable by downstream consumers.
+Downstream modules can import the library packages outside `internal/`. The `cmd/` packages are commands. The root package and `decompress/lz4` do not import the Zstandard dependency. Only programs that import `decompress/zstd` or build `cmd/cfsread-compress` link it.
 
 ---
 
@@ -64,16 +71,16 @@ flowchart TD
 
 ### Root package (`cfsread`)
 
-The root package is the public API surface. It owns:
+The root package holds the public API:
 
-- **`Reader`** — the primary entry point. Orchestrates cache lookups, singleflight coalescing, decompression dispatch, and observability hooks.
-- **`Source`** — pairs an `fs.FS` with a cache namespace ID. Constructed directly or via `NewRootSource`.
-- **`Options`** — configures cache bounds, decompressor registry, metrics, and logger.
-- **`Metrics` / `Logger`** — observation interfaces with no-op defaults.
-- **`EvictionReason`** — enum for why a cache entry was removed.
-- **Sentinel errors** — `ErrReaderClosed`, `ErrInvalidSource`, `ErrEmptySourceID`, `ErrNilSourceFS`.
+- `Reader` is the entry point. It runs cache lookups, singleflight coalescing, decompressor dispatch, and the metrics and logger calls.
+- `Source` pairs an `fs.FS` with a cache namespace ID. Construct it directly or with `NewRootSource`.
+- `Options` sets the cache bounds, decompressor registry, metrics, and logger.
+- `Metrics` and `Logger` are observation interfaces with no-op defaults.
+- `EvictionReason` says why a cache entry was removed.
+- The sentinel errors are `ErrReaderClosed`, `ErrInvalidSource`, `ErrEmptySourceID`, and `ErrNilSourceFS`.
 
-The `Reader` does not own any background goroutines. All work happens synchronously on the caller's goroutine (or the singleflight callback's goroutine).
+The `Reader` starts no background goroutines. All work runs on the caller's goroutine, or on the goroutine that runs the singleflight callback.
 
 ### `decompress`
 
@@ -109,23 +116,41 @@ classDiagram
     note for Registry "Entries sorted by descending magic length. First match = longest match."
 ```
 
-**Registration validation:**
+`Register` validates each decompressor:
 
-- Rejects nil `Decompressor`
-- Rejects zero-length `Magic()` return
-- Rejects empty byte slices within `Magic()`
-- Rejects duplicate magic sequences (returns `ErrDuplicateMagic`)
-- Defensive-copies all magic bytes at registration time
+- It rejects a nil `Decompressor`.
+- It rejects a `Magic()` result with no entries.
+- It rejects an empty byte slice within `Magic()`.
+- It rejects a magic sequence that is already registered and returns `ErrDuplicateMagic`.
+- It copies all magic bytes, so later changes to the caller's slices have no effect.
 
-**Dispatch:** `Match` inspects the first `MaxMagicLen` bytes of a file. Entries are sorted by descending magic length so the first `HasPrefix` match is the longest (most specific) one.
+`Match` inspects the first `MaxMagicLen` bytes of a file. Entries are sorted by descending magic length, so the first `HasPrefix` match is the longest one.
 
 ### `decompress/lz4`
 
-The official LZ4 frame-format plugin. Implements `Decompressor` using [`github.com/pierrec/lz4/v4`](https://github.com/pierrec/lz4). Allocates a 4× expansion buffer for decompression output, reused when the caller provides a `dst` with sufficient capacity.
+The LZ4 frame-format plugin. It implements `Decompressor` with [`github.com/pierrec/lz4/v4`](https://github.com/pierrec/lz4). When the caller passes a `dst` with enough capacity, the plugin reuses it. When the caller passes no capacity and the first frame declares a content size of at most 8 MiB, the plugin reads the frame header and then allocates that size. Otherwise it allocates four times the compressed size. Frames without a content size still decode.
+
+### `decompress/zstd`
+
+The opt-in Zstandard frame-format plugin. It uses [`github.com/klauspost/compress/zstd`](https://pkg.go.dev/github.com/klauspost/compress/zstd). `zstd.New` builds one decoder that all calls share. The caller that registers the plugin owns it and calls `Close` after the last read.
+
+- Detection requires the standard frame prefix `28 B5 2F FD`. A file that starts with a skippable frame is returned unchanged.
+- `Options` sets the decoded-size limit (default 64 MiB), the frame window limit (default 64 MiB, and at most the decoded-size limit), and the number of decoder slots (default the smaller of four and `GOMAXPROCS` when `New` runs).
+- `Decompress` holds a read lock and `Close` takes the write lock. `Close` waits for running decodes and can be called more than once. Later calls return `ErrClosed`.
+- A call that finds every slot busy waits for one. The `Decompressor` interface has no context, so the wait cannot be cancelled.
+- For concatenated frames without declared content sizes, the library checks the total after each frame. Peak output can reach about twice the limit before the decoder rejects the file.
+
+### `cmd/cfsread-compress` and `cmd/cfsread-lz4`
+
+Both commands rewrite assets in place before an application embeds them. `cfsread-compress` selects LZ4 or Zstd with `-codec` and the compression effort with `-level`, and checks both flags before it reads any file. LZ4 output records the content size. Zstd output skips inputs larger than `zstd.DefaultMaxDecodedBytes`. The deprecated `cfsread-lz4` writes LZ4 frames with its original settings and no content size.
+
+### `internal/assetcompress`
+
+The walk and file replacement shared by both commands. `Run` walks a directory without following symlinks and processes regular files only. It skips empty files, files with a known compressed prefix, and files that would not shrink. Each replacement writes a temporary file in the same directory, copies the permissions, and renames it over the original. The first error stops the walk and leaves files already replaced in place. Each command passes its own encoder.
 
 ### `internal/cache`
 
-Bounded LRU cache keyed by `(FSName, Path)`. Not exported — used exclusively by `Reader`.
+Bounded LRU cache keyed by `(FSName, Path)`. Only `Reader` uses it.
 
 ```mermaid
 flowchart LR
@@ -150,19 +175,19 @@ flowchart LR
     SIZE -- yes --> EVICT3["evict tail (size)"]
 ```
 
-**Eviction order on `Put`:**
+`Put` evicts in this order:
 
-1. Lazy sweep — advance a cursor from the tail, dropping up to `min(8, len/16+1)` expired entries
-2. Count eviction — evict LRU tail while `Len > MaxItems`
-3. Size eviction — evict LRU tail while `Bytes > MaxBytes`
+1. The lazy sweep advances a cursor from the tail and drops up to `min(8, len/16+1)` expired entries.
+2. Count eviction removes the LRU tail while `Len > MaxItems`.
+3. Size eviction removes the LRU tail while `Bytes > MaxBytes`.
 
-**Passive age eviction on `Get`:** if a requested entry has exceeded `MaxAge`, it is evicted and a miss is returned.
+`Get` evicts a requested entry that has exceeded `MaxAge` and returns a miss.
 
-**Concurrency:** protected by `sync.Mutex`. No background goroutines.
+A `sync.Mutex` protects the cache. It starts no background goroutines.
 
 ### `internal/leakcheck`
 
-Test infrastructure. Provides `Check(m *testing.M) int` which runs a test suite and then inspects the `runtime/pprof` `goroutineleak` profile. Each test package uses this in its `TestMain`.
+A test helper. `Check(m *testing.M) int` runs a test suite and then inspects the `runtime/pprof` `goroutineleak` profile. The root, `decompress`, `decompress/lz4`, and `internal/cache` packages call it from `TestMain`.
 
 ---
 
@@ -181,12 +206,12 @@ sequenceDiagram
     G1->>LRU: Get("app", "data.lz4")
     LRU-->>G1: miss
     G1->>SF: Do("app\x00data.lz4", loadAndCache)
-    Note over G1,SF: G1 is the first caller — executes the callback
+    Note over G1,SF: G1 is the first caller and runs the callback
 
     G2->>LRU: Get("app", "data.lz4")
     LRU-->>G2: miss
     G2->>SF: Do("app\x00data.lz4")
-    Note over G2,SF: G2 blocks — same key in flight
+    Note over G2,SF: G2 blocks while the same key is in flight
 
     G3->>LRU: Get("app", "data.lz4")
     LRU-->>G3: miss
@@ -196,7 +221,7 @@ sequenceDiagram
     Note over G1,FS: Only G1 performs I/O
     G1->>FS: Open("data.lz4")
     G1->>FS: ReadAll
-    G1->>DEC: Match → Decompress
+    G1->>DEC: Match, then Decompress
     G1->>LRU: Put(key, decompressed)
     G1-->>SF: return bytes
 
@@ -205,11 +230,11 @@ sequenceDiagram
     SF-->>G3: bytes (shared result)
 ```
 
-Key properties:
+Properties:
 
-- **Singleflight key** is `sourceID + "\x00" + path` — collision-free since source IDs are validated as non-empty.
-- **Cache isolation:** sources with different IDs have independent cache namespaces and independent singleflight keys.
-- **No thundering herd:** all concurrent readers of the same `(source, path)` share one in-flight operation.
+- The singleflight key is `sourceID + "\x00" + path`. `Read` rejects an empty source ID, so a key always has a non-empty prefix before the separator.
+- Sources with different IDs have separate cache namespaces and separate singleflight keys.
+- All concurrent readers of the same `(source, path)` share one in-flight operation.
 
 ---
 
@@ -217,12 +242,12 @@ Key properties:
 
 ```go
 type Key struct {
-    FSName string  // Source.ID — the cache namespace
+    FSName string  // Source.ID, the cache namespace
     Path   string  // file path within the fs.FS
 }
 ```
 
-Two sources can serve the same logical file path without colliding in the cache. This allows independent cache lifetimes and invalidation scopes per filesystem.
+Two sources can serve the same file path without colliding in the cache. Each filesystem has its own cache entries and can be invalidated on its own.
 
 ---
 
@@ -245,8 +270,7 @@ flowchart TD
         EE["ErrEmptyMagic"]
         ED["ErrDuplicateMagic<br/>(wrapped with details)"]
     end
-end
 ```
 
-- `ErrInvalidSource` wraps either `ErrEmptySourceID` or `ErrNilSourceFS`, so `errors.Is(err, ErrInvalidSource)` catches both.
+- A source validation error from `Read` wraps both `ErrInvalidSource` and the specific cause, `ErrEmptySourceID` or `ErrNilSourceFS`. `errors.Is` matches either sentinel.
 - `ErrDuplicateMagic` is wrapped with `fmt.Errorf("%w: ...")` to preserve `errors.Is` while including the conflicting magic bytes and decompressor name.

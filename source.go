@@ -1,5 +1,3 @@
-// Package cfsread provides tools for reading and decompressing files from
-// filesystem sources.
 package cfsread
 
 import (

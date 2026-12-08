@@ -1,0 +1,164 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"embed"
+	"encoding/json"
+	"flag"
+	"io/fs"
+	"log"
+	"os"
+	"runtime"
+	"slices"
+	"sync"
+	"time"
+
+	"github.com/lbe/cfsread"
+	"github.com/lbe/cfsread/decompress"
+)
+
+//go:embed assets
+var assets embed.FS
+
+type readMetric struct {
+	NSPerOp     float64 `json:"ns_per_op"`
+	BytesPerOp  float64 `json:"bytes_per_op"`
+	AllocsPerOp float64 `json:"allocs_per_op"`
+}
+
+type parallelMetric struct {
+	ReadsPerSecond float64 `json:"reads_per_second"`
+	P95NS          int64   `json:"p95_ns"`
+}
+
+func main() {
+	verify := flag.String("verify", "", "compare each embedded file to the original directory")
+	stress := flag.Bool("stress", false, "measure concurrent reads of the 8 MiB files")
+	file := flag.String("file", "", "measure a single cold read")
+	jobs := flag.Int("jobs", 8, "parallel readers")
+	slots := flag.Int("slots", 0, "decoder slots")
+	lowMem := flag.Bool("lowmem", true, "use the low-memory decoder configuration")
+	flag.Parse()
+
+	root, err := fs.Sub(assets, "assets")
+	check(err)
+	var names []string
+	check(fs.WalkDir(root, ".", func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.Type().IsRegular() {
+			names = append(names, path)
+		}
+		return nil
+	}))
+	registry := decompress.NewRegistry()
+	closeDecoder, err := registerCodec(registry, *slots, *lowMem)
+	check(err)
+	defer closeDecoder()
+	src := cfsread.Source{ID: "assets", FS: root}
+	cold := cfsread.New(cfsread.Options{Registry: registry, MaxEntries: 1})
+
+	if *verify != "" {
+		originals := os.DirFS(*verify)
+		for _, name := range names {
+			want, err := fs.ReadFile(originals, name)
+			check(err)
+			if !bytes.Equal(read(cold, src, name), want) {
+				log.Fatalf("decoded content differs for %s", name)
+			}
+		}
+		return
+	}
+	if *stress {
+		check(json.NewEncoder(os.Stdout).Encode(parallel(cold, src, names[:*jobs], 3)))
+		return
+	}
+	if *file != "" {
+		check(json.NewEncoder(os.Stdout).Encode(measure(cold, src, []string{*file}, 1, true)))
+		return
+	}
+	coldMetric := measure(cold, src, names, max(3000, 3*len(names)), false)
+	warm := cfsread.New(cfsread.Options{Registry: registry})
+	for _, name := range names {
+		read(warm, src, name)
+	}
+	warmMetric := measure(warm, src, names, 30000, false)
+	parallelResult := parallel(cold, src, names[:min(*jobs, len(names))], 5)
+	check(json.NewEncoder(os.Stdout).Encode(map[string]any{
+		"cold": coldMetric, "warm": warmMetric, "parallel": parallelResult,
+	}))
+}
+
+func read(reader *cfsread.Reader, src cfsread.Source, name string) []byte {
+	data, err := reader.Read(context.Background(), src, name)
+	check(err)
+	return data
+}
+
+func check(err error) {
+	if err != nil {
+		log.Fatal(err)
+	}
+}
+
+// minDuration is the shortest time each measurement runs. FreeBSD samples a
+// process's peak RSS at clock ticks, so the workload must span many ticks.
+const minDuration = 100 * time.Millisecond
+
+// measure reads names in batches of n, cycling through them, until it has
+// run for minDuration. With invalidate, every read misses the cache.
+func measure(reader *cfsread.Reader, src cfsread.Source, names []string, n int, invalidate bool) readMetric {
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	start := now()
+	reads := 0
+	for reads == 0 || since(start) < minDuration {
+		for i := range n {
+			name := names[(reads+i)%len(names)]
+			if invalidate {
+				reader.Invalidate(src.ID, name)
+			}
+			read(reader, src, name)
+		}
+		reads += n
+	}
+	elapsed := since(start)
+	runtime.ReadMemStats(&after)
+	return readMetric{
+		NSPerOp:     float64(elapsed.Nanoseconds()) / float64(reads),
+		BytesPerOp:  float64(after.TotalAlloc-before.TotalAlloc) / float64(reads),
+		AllocsPerOp: float64(after.Mallocs-before.Mallocs) / float64(reads),
+	}
+}
+
+// parallel reads names concurrently from invalidated keys for at least
+// rounds rounds and minDuration.
+func parallel(reader *cfsread.Reader, src cfsread.Source, names []string, rounds int) parallelMetric {
+	var latencies []int64
+	var total time.Duration
+	for round := 0; round < rounds || total < minDuration; round++ {
+		for _, name := range names {
+			reader.Invalidate(src.ID, name)
+		}
+		roundLatencies := make([]int64, len(names))
+		var wg sync.WaitGroup
+		start := now()
+		for i, name := range names {
+			wg.Go(func() {
+				callStart := now()
+				read(reader, src, name)
+				roundLatencies[i] = since(callStart).Nanoseconds()
+			})
+		}
+		wg.Wait()
+		total += since(start)
+		latencies = append(latencies, roundLatencies...)
+	}
+	slices.Sort(latencies)
+	return parallelMetric{
+		ReadsPerSecond: float64(len(latencies)) / total.Seconds(),
+		P95NS:          latencies[(95*len(latencies)-1)/100],
+	}
+}

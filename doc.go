@@ -4,21 +4,18 @@
 // # Purpose
 //
 // cfsread reads files from filesystem sources (embed.FS, os.Root, fstest.MapFS,
-// or any io/fs.FS), transparently decompresses them based on magic-byte
-// detection, and caches the results in a bounded LRU cache. It is designed for
-// high-throughput read-mostly workloads where the same files are read
-// repeatedly — for example, serving static assets or loading configuration
-// templates.
+// or any io/fs.FS), decompresses them based on magic-byte detection, and caches
+// the results in a bounded LRU cache. It is designed for read-mostly workloads
+// that read the same files repeatedly, such as static assets and templates.
 //
-// # Concurrency Model
+// # Concurrency model
 //
 // All Reader methods are safe for concurrent use. A singleflight.Group
-// coalesces concurrent reads of the same (source ID, path) pair so that only
-// one goroutine performs the underlying filesystem I/O and decompression;
-// the rest wait for and share the result. This eliminates thundering-herd
-// behaviour under load.
+// coalesces concurrent reads of the same (source ID, path) pair. One goroutine
+// opens, reads, and decompresses the file. The other callers wait for that
+// goroutine and share its result.
 //
-// # Cache and Eviction
+// # Cache and eviction
 //
 // The cache is an LRU with three optional bounds:
 //   - MaxBytes:   per-entry size limit; entries exceeding this bypass the cache.
@@ -28,28 +25,26 @@
 //
 // Evictions are reported through the Metrics interface.
 //
-// # Decompression Plugins
+// # Decompression plugins
 //
-// Decompression is pluggable. A codec implements the decompress.Decompressor
-// interface (Name, Magic, Decompress) and is registered via
-// decompress.Registry. Matching is based on leading magic bytes; the longest
-// match wins. An official LZ4 frame-format plugin is provided in the
-// github.com/lbe/cfsread/decompress/lz4 sub-package.
+// A codec implements the decompress.Decompressor interface (Name, Magic,
+// Decompress) and is registered with a decompress.Registry. The registry
+// matches leading magic bytes, and the longest match wins. The
+// github.com/lbe/cfsread/decompress/lz4 package provides an LZ4 frame plugin.
+// The github.com/lbe/cfsread/decompress/zstd package provides an opt-in
+// Zstandard frame plugin. Programs that do not import it do not link the
+// Zstandard dependency.
 //
-// # Context Support
+// # Context support
 //
-// The Read method accepts a context.Context. Cancellation is checked before
-// work begins and again after the file has been read into memory (before
-// decompression output is used). An already-cancelled context returns
-// immediately. However, once I/O or decompression has started, the operation
-// runs to completion even if the context is cancelled mid-flight.
+// Read accepts a context.Context. Read checks for cancellation before it
+// starts and again after it reads the file into memory, before decompression.
+// An already-cancelled context returns immediately. Read does not check the
+// context while I/O or decompression runs, so that work runs to completion.
 //
-// # Cache Invalidation
+// # Cache invalidation
 //
-// Two invalidation methods are provided:
-//   - Invalidate(fsName, path) removes a single cached entry.
-//   - InvalidateFS(fsName) removes all entries for a given filesystem.
-//
-// Both are useful when the underlying files change externally and the cache
-// must be selectively refreshed.
+// Invalidate(fsName, path) removes one cached entry. InvalidateFS(fsName)
+// removes all entries for a filesystem. Use them when the underlying files
+// change.
 package cfsread

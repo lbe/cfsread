@@ -1,0 +1,40 @@
+//go:build windows
+
+package main
+
+import (
+	"syscall"
+	"time"
+	"unsafe"
+)
+
+// Go's monotonic clock on windows/amd64 and windows/386 advances only at
+// timer interrupts, which can be 15.6 ms apart. QueryPerformanceCounter
+// resolves about 100 ns, which single reads need.
+var (
+	kernel32                = syscall.NewLazyDLL("kernel32.dll")
+	queryPerformanceCounter = kernel32.NewProc("QueryPerformanceCounter")
+	counterFrequency        = performanceFrequency()
+)
+
+func performanceFrequency() int64 {
+	var frequency int64
+	if ok, _, err := kernel32.NewProc("QueryPerformanceFrequency").Call(uintptr(unsafe.Pointer(&frequency))); ok == 0 {
+		panic(err)
+	}
+	return frequency
+}
+
+// now returns a timestamp in QueryPerformanceCounter ticks.
+func now() int64 {
+	var counter int64
+	_, _, _ = queryPerformanceCounter.Call(uintptr(unsafe.Pointer(&counter)))
+	return counter
+}
+
+// since returns the time elapsed after a timestamp from now.
+func since(start int64) time.Duration {
+	ticks := now() - start
+	seconds, rest := ticks/counterFrequency, ticks%counterFrequency
+	return time.Duration(seconds)*time.Second + time.Duration(rest*int64(time.Second)/counterFrequency)
+}
